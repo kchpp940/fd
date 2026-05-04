@@ -673,42 +673,6 @@ pub struct Opts {
     #[arg(long, aliases(&["mount", "xdev"]), hide_short_help = true, long_help)]
     pub one_file_system: bool,
 
-    /// Enable caching of search results for large repositories.
-    ///
-    /// When enabled, fd will cache directory traversal results, filter conditions,
-    /// and output ordering information. Subsequent searches with the same root directory
-    /// and identical key parameters will reuse the cached results instead of re-scanning
-    /// the filesystem.
-    ///
-    /// Cache is stored in the user's cache directory (e.g., ~/.cache/fd on Unix).
-    /// The cache automatically invalidates when:
-    /// - Search parameters change
-    /// - Root directory is modified
-    /// - Cache expires (default: 5 minutes)
-    ///
-    /// Note: This option does NOT work with --exec, --exec-batch, or --list-details.
-    #[arg(
-        long,
-        help = "Enable caching of search results for large repositories",
-        long_help,
-        conflicts_with_all(&["exec", "exec_batch", "list_details"])
-    )]
-    pub cache: bool,
-
-    /// Explicitly disable caching (useful to override configuration file settings).
-    #[arg(long, overrides_with = "cache", hide_short_help = true, action = clap::ArgAction::SetFalse)]
-    pub no_cache: bool,
-
-    /// Specify a custom directory for storing cache files.
-    ///
-    /// By default, fd uses the user's cache directory (e.g., ~/.cache/fd on Unix).
-    #[arg(long, value_name = "dir", hide_short_help = true, long_help)]
-    pub cache_dir: Option<PathBuf>,
-
-    /// Clear all cached search results and exit.
-    #[arg(long, exclusive = true, hide_short_help = true, long_help)]
-    pub clear_cache: bool,
-
     #[cfg(feature = "completions")]
     #[arg(long, hide = true, exclusive = true)]
     gen_completions: Option<Option<Shell>>,

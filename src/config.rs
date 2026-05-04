@@ -3,7 +3,6 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use lscolors::LsColors;
 use regex::bytes::RegexSet;
 
-use crate::cache::CacheManager;
 use crate::exec::CommandSet;
 use crate::filetypes::FileTypes;
 #[cfg(unix)]
@@ -12,7 +11,6 @@ use crate::filter::{SizeFilter, TimeFilter};
 use crate::fmt::FormatTemplate;
 
 /// Configuration options for *fd*.
-#[derive(Clone)]
 pub struct Config {
     /// Whether the search is case-sensitive or case-insensitive.
     pub case_sensitive: bool,
@@ -135,12 +133,6 @@ pub struct Config {
 
     /// Names that should stop traversal down their parent. (e.g. https://bford.info/cachedir/).
     pub ignore_contain: Vec<String>,
-
-    /// Whether caching is enabled.
-    pub use_cache: bool,
-
-    /// Cache manager for storing and retrieving cached search results.
-    pub cache_manager: Option<CacheManager>,
 }
 
 impl Config {
