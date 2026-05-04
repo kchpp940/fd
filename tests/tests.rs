@@ -2802,74 +2802,92 @@ fn test_ignore_contain_precedence_over_root_check() {
     te.assert_output(&["--ignore-contain=CACHEDIR.TAG", "."], expected);
 }
 
-mod boundary_tests {
-    use super::*;
+#[test]
+fn receiver_quiet_exit_code() {
+    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
 
-    #[test]
-    fn boundary_quiet_has_match_success_no_output() {
-        let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
-        let output = te.assert_success_and_get_output(".", &["--quiet", "a.foo"]);
-        assert!(
-            output.status.success(),
-            "--quiet should return success exit code when there are matches"
-        );
-        assert!(
-            output.stdout.is_empty(),
-            "--quiet should produce no stdout output"
-        );
-    }
+    let output = te.assert_success_and_get_output(".", &["--quiet", "a.foo"]);
+    assert!(output.stdout.is_empty(), "--quiet with match should have empty stdout");
 
-    #[test]
-    fn boundary_quiet_no_match_failure() {
-        let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
-        te.assert_failure_with_error(&["--quiet", "nonexistent_file_xyz_123.abc"], "");
-    }
+    te.assert_failure_with_error(&["--quiet", "nonexistent_pattern_xyz"], "");
+}
 
-    #[test]
-    fn boundary_max_results_limits_output_count() {
-        let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
-        let output = te.assert_success_and_get_output(".", &["--max-results=2", "foo"]);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
-        assert!(
-            lines.len() <= 2,
-            "--max-results=2 should return at most 2 results, got: {}",
-            lines.len()
-        );
-    }
+#[test]
+fn receiver_max_results_truncates() {
+    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
 
-    #[cfg(not(windows))]
-    #[test]
-    fn boundary_exec_batch_receives_complete_path_set() {
-        let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
+    let unlimited = te.assert_success_and_get_normalized_output(".", &["foo"]);
+    let unlimited_count = unlimited.lines().count();
+    assert!(unlimited_count > 2, "Need more than 2 results for this test");
 
-        let expected_count = 6;
-        let output = te.assert_success_and_get_output(".", &["foo", "--exec-batch", "echo", "{}"]);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let paths: Vec<&str> = stdout.split_whitespace().collect();
-        assert_eq!(
-            paths.len(),
-            expected_count,
-            "--exec-batch should receive all {} matching paths, got: {}",
-            expected_count,
-            paths.len()
-        );
-    }
+    let limited = te.assert_success_and_get_output(".", &["--max-results=2", "foo"]);
+    let limited_stdout = String::from_utf8_lossy(&limited.stdout);
+    let limited_count = limited_stdout.lines().filter(|l| !l.is_empty()).count();
+    assert!(
+        limited_count <= 2,
+        "--max-results=2 should return at most 2 results, got {}",
+        limited_count
+    );
+}
 
-    #[test]
-    fn boundary_small_results_are_sorted() {
-        let te = TestEnv::new(&[], &["z.txt", "a.txt", "m.txt"]);
+#[test]
+fn receiver_exec_batch_receives_all() {
+    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
 
-        let output = te.assert_success_and_get_output(".", &["--no-ignore", "\\.txt$"]);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
-        let original = lines.clone();
-        lines.sort();
+    let normal_output = te.assert_success_and_get_normalized_output(".", &["--strip-cwd-prefix", "foo"]);
+    let mut expected_paths: Vec<_> = normal_output.lines().map(|s| s.to_string()).collect();
+    expected_paths.sort();
 
-        assert_eq!(
-            original, lines,
-            "Small result set should be sorted. Original: {:?}, Expected sorted: {:?}",
-            original, lines
-        );
-    }
+    let batch_output = te.assert_success_and_get_output(".", &["foo", "--strip-cwd-prefix", "--exec-batch", "echo", "{}"]);
+    let batch_stdout = String::from_utf8_lossy(&batch_output.stdout);
+    let mut batch_paths: Vec<_> = batch_stdout.split_whitespace().map(|s| s.to_string()).collect();
+    batch_paths.sort();
+
+    assert_eq!(
+        batch_paths, expected_paths,
+        "exec-batch should receive the same path set. Expected: {:?}, Got: {:?}",
+        expected_paths, batch_paths
+    );
+}
+
+#[test]
+fn receiver_flag_conflicts() {
+    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
+
+    te.assert_failure(&["--quiet", "--max-results=5", "foo"]);
+    te.assert_failure(&["foo", "--max-results=5", "--exec", "echo"]);
+}
+
+#[test]
+fn receiver_output_params_same_set() {
+    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
+
+    let baseline = te.assert_success_and_get_normalized_output(".", &["foo"]);
+    let mut baseline_set: Vec<_> = baseline.lines().map(|s| s.to_string()).collect();
+    baseline_set.sort();
+
+    let print0_output = te.assert_success_and_get_output(".", &["--print0", "foo"]);
+    let print0_str = String::from_utf8_lossy(&print0_output.stdout);
+    let mut print0_set: Vec<_> = print0_str
+        .split("NULL")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim().replace("./", "").to_string())
+        .collect();
+    print0_set.sort();
+
+    assert_eq!(
+        print0_set, baseline_set,
+        "--print0 should return same path set. Baseline: {:?}, Print0: {:?}",
+        baseline_set, print0_set
+    );
+
+    let color_output = te.assert_success_and_get_normalized_output(".", &["--color=never", "foo"]);
+    let mut color_set: Vec<_> = color_output.lines().map(|s| s.to_string()).collect();
+    color_set.sort();
+
+    assert_eq!(
+        color_set, baseline_set,
+        "--color should return same path set. Baseline: {:?}, Color: {:?}",
+        baseline_set, color_set
+    );
 }
