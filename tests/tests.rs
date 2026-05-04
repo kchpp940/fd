@@ -2834,19 +2834,28 @@ fn receiver_max_results_truncates() {
 fn receiver_exec_batch_receives_all() {
     let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
 
-    let normal_output = te.assert_success_and_get_normalized_output(".", &["--strip-cwd-prefix", "foo"]);
-    let mut expected_paths: Vec<_> = normal_output.lines().map(|s| s.to_string()).collect();
-    expected_paths.sort();
+    let baseline = te.assert_success_and_get_normalized_output(".", &["--strip-cwd-prefix", "foo"]);
+    let baseline_set: std::collections::BTreeSet<_> = baseline.lines().collect();
 
-    let batch_output = te.assert_success_and_get_output(".", &["foo", "--strip-cwd-prefix", "--exec-batch", "echo", "{}"]);
+    let batch_output = te.assert_success_and_get_output(
+        ".",
+        &["foo", "--strip-cwd-prefix", "--exec-batch", "printf", "%s\\n", "{}"],
+    );
     let batch_stdout = String::from_utf8_lossy(&batch_output.stdout);
-    let mut batch_paths: Vec<_> = batch_stdout.split_whitespace().map(|s| s.to_string()).collect();
-    batch_paths.sort();
+    let batch_normalized = {
+        let mut lines: Vec<_> = batch_stdout
+            .lines()
+            .map(|line| line.replace('/', std::path::MAIN_SEPARATOR_STR))
+            .collect();
+        lines.sort();
+        lines.join("\n")
+    };
+    let batch_set: std::collections::BTreeSet<_> = batch_normalized.lines().collect();
 
     assert_eq!(
-        batch_paths, expected_paths,
+        batch_set, baseline_set,
         "exec-batch should receive the same path set. Expected: {:?}, Got: {:?}",
-        expected_paths, batch_paths
+        baseline_set, batch_set
     );
 }
 
@@ -2862,18 +2871,16 @@ fn receiver_flag_conflicts() {
 fn receiver_output_params_same_set() {
     let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
 
-    let baseline = te.assert_success_and_get_normalized_output(".", &["foo"]);
-    let mut baseline_set: Vec<_> = baseline.lines().map(|s| s.to_string()).collect();
-    baseline_set.sort();
+    let baseline = te.assert_success_and_get_normalized_output(".", &["--strip-cwd-prefix", "foo"]);
+    let baseline_set: std::collections::BTreeSet<_> = baseline.lines().collect();
 
-    let print0_output = te.assert_success_and_get_output(".", &["--print0", "foo"]);
-    let print0_str = String::from_utf8_lossy(&print0_output.stdout);
-    let mut print0_set: Vec<_> = print0_str
-        .split("NULL")
+    let print0_output = te.assert_success_and_get_output(".", &["--strip-cwd-prefix", "--print0", "foo"]);
+    let print0_bytes = &print0_output.stdout;
+    let print0_set: std::collections::BTreeSet<_> = print0_bytes
+        .split(|&b| b == b'\0')
         .filter(|s| !s.is_empty())
-        .map(|s| s.trim().replace("./", "").to_string())
+        .map(|s| String::from_utf8_lossy(s).replace('/', std::path::MAIN_SEPARATOR_STR))
         .collect();
-    print0_set.sort();
 
     assert_eq!(
         print0_set, baseline_set,
@@ -2881,9 +2888,8 @@ fn receiver_output_params_same_set() {
         baseline_set, print0_set
     );
 
-    let color_output = te.assert_success_and_get_normalized_output(".", &["--color=never", "foo"]);
-    let mut color_set: Vec<_> = color_output.lines().map(|s| s.to_string()).collect();
-    color_set.sort();
+    let color_output = te.assert_success_and_get_normalized_output(".", &["--strip-cwd-prefix", "--color=never", "foo"]);
+    let color_set: std::collections::BTreeSet<_> = color_output.lines().collect();
 
     assert_eq!(
         color_set, baseline_set,
