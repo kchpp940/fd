@@ -2801,3 +2801,67 @@ fn test_ignore_contain_precedence_over_root_check() {
     let expected = "";
     te.assert_output(&["--ignore-contain=CACHEDIR.TAG", "."], expected);
 }
+
+#[test]
+fn test_quiet_returns_success_on_match() {
+    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
+    let output = te.assert_success_and_get_output(".", &["--quiet", "a.foo"]);
+    assert!(
+        output.status.success(),
+        "--quiet should return success when there are matches"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "--quiet should produce no output"
+    );
+}
+
+#[test]
+fn test_quiet_returns_failure_on_no_match() {
+    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
+    te.assert_failure_with_error(&["--quiet", "nonexistent_file.xyz"], "");
+}
+
+#[test]
+fn test_max_results_truncates_output() {
+    let te = TestEnv::new(DEFAULT_DIRS, DEFAULT_FILES);
+    let output = te.assert_success_and_get_output(".", &["--max-results=2", "foo"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
+    assert!(
+        lines.len() <= 2,
+        "--max-results=2 should return at most 2 results, got: {}",
+        lines.len()
+    );
+}
+
+#[test]
+fn test_exec_batch_receives_all_matches() {
+    if cfg!(windows) {
+        return;
+    }
+    let (te, _abs_path) = get_test_env_with_abs_path(DEFAULT_DIRS, DEFAULT_FILES);
+    let te = te.normalize_line(true);
+
+    te.assert_output(
+        &["foo", "--exec-batch", "echo", "{}"],
+        "./a.foo ./one/b.foo ./one/two/C.Foo2 ./one/two/c.foo ./one/two/three/d.foo ./one/two/three/directory_foo",
+    );
+}
+
+#[test]
+fn test_small_results_are_sorted() {
+    let te = TestEnv::new(&[], &["z.txt", "a.txt", "m.txt"]);
+
+    let output = te.assert_success_and_get_output(".", &["--no-ignore", "\\.txt$"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
+    let original = lines.clone();
+    lines.sort();
+
+    assert_eq!(
+        original, lines,
+        "Small result set should be sorted. Got: {:?}, expected: {:?}",
+        original, lines
+    );
+}

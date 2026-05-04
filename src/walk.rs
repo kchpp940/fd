@@ -23,28 +23,13 @@ use crate::exit_codes::{ExitCode, merge_exitcodes};
 use crate::filesystem;
 use crate::output;
 
-/// The receiver thread can either be buffering results or directly streaming to the console.
-#[derive(PartialEq)]
-enum ReceiverMode {
-    /// Receiver is still buffering in order to sort the results, if the search finishes fast
-    /// enough.
-    Buffering,
-
-    /// Receiver is directly printing results to the output.
-    Streaming,
-}
-
-/// The Worker threads can result in a valid entry having PathBuf or an error.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum WorkerResult {
-    // Errors should be rare, so it's probably better to allow large_enum_variant than
-    // to box the Entry variant
     Entry(DirEntry),
     Error(ignore::Error),
 }
 
-/// A batch of WorkerResults to send over a channel.
 #[derive(Clone)]
 struct Batch {
     items: Arc<Mutex<Option<Vec<WorkerResult>>>>,
@@ -71,7 +56,6 @@ impl IntoIterator for Batch {
     }
 }
 
-/// Wrapper that sends batches of items at once over a channel.
 struct BatchSender {
     batch: Batch,
     tx: Sender<Batch>,
@@ -87,17 +71,13 @@ impl BatchSender {
         }
     }
 
-    /// Check if we need to flush a batch.
     fn needs_flush(&self, batch: Option<&Vec<WorkerResult>>) -> bool {
         match batch {
-            // Limit the batch size to provide some backpressure
             Some(vec) => vec.len() >= self.limit,
-            // Batch was already taken by the receiver, so make a new one
             None => true,
         }
     }
 
-    /// Add an item to a batch.
     fn send(&mut self, item: WorkerResult) -> Result<(), SendError<()>> {
         let mut batch = self.batch.lock();
 
@@ -111,7 +91,6 @@ impl BatchSender {
         items.push(item);
 
         if items.len() == 1 {
-            // New batch, send it over the channel
             self.tx
                 .send(self.batch.clone())
                 .map_err(|_| SendError(()))?;
@@ -121,48 +100,86 @@ impl BatchSender {
     }
 }
 
-/// Maximum size of the output buffer before flushing results to the console
 const MAX_BUFFER_LENGTH: usize = 1000;
-/// Default duration until output buffering switches to streaming.
 const DEFAULT_MAX_BUFFER_TIME: Duration = Duration::from_millis(100);
 
-/// Wrapper for the receiver thread's buffering behavior.
-struct ReceiverBuffer<'a, W> {
-    /// The configuration.
-    config: &'a Config,
-    /// For shutting down the senders.
-    quit_flag: &'a AtomicBool,
-    /// The ^C notifier.
-    interrupt_flag: &'a AtomicBool,
-    /// Receiver for worker results.
-    rx: Receiver<Batch>,
-    /// Standard output.
+enum ReceiverMode {
+    Buffering,
+    Streaming,
+}
+
+struct PrintContext<'a, W: Write> {
     stdout: W,
-    /// The current buffer mode.
+    config: &'a Config,
+    interrupt_flag: &'a AtomicBool,
+}
+
+impl<'a, W: Write> PrintContext<'a, W> {
+    fn new(stdout: W, config: &'a Config, interrupt_flag: &'a AtomicBool) -> Self {
+        Self {
+            stdout,
+            config,
+            interrupt_flag,
+        }
+    }
+
+    fn print(&mut self, entry: &DirEntry) -> Result<(), ExitCode> {
+        if let Err(e) = output::print_entry(&mut self.stdout, entry, self.config) {
+            if e.kind() != ::std::io::ErrorKind::BrokenPipe {
+                print_error(format!("Could not write to output: {e}"));
+                return Err(ExitCode::GeneralError);
+            }
+        }
+
+        if self.interrupt_flag.load(Ordering::Relaxed) {
+            let _ = self.stdout.flush();
+            return Err(ExitCode::KilledBySigint);
+        }
+
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), ExitCode> {
+        if self.stdout.flush().is_err() {
+            return Err(ExitCode::GeneralError);
+        }
+        Ok(())
+    }
+
+    fn into_inner(self) -> W {
+        self.stdout
+    }
+}
+
+struct ReceiverBuffer<'a, W> {
+    config: &'a Config,
+    quit_flag: &'a AtomicBool,
+    print_ctx: PrintContext<'a, W>,
+    rx: Receiver<Batch>,
     mode: ReceiverMode,
-    /// The deadline to switch to streaming mode.
     deadline: Instant,
-    /// The buffer of quickly received paths.
     buffer: Vec<DirEntry>,
-    /// Result count.
     num_results: usize,
 }
 
 impl<'a, W: Write> ReceiverBuffer<'a, W> {
-    /// Create a new receiver buffer.
-    fn new(state: &'a WorkerState, rx: Receiver<Batch>, stdout: W) -> Self {
+    fn new(
+        state: &'a WorkerState,
+        rx: Receiver<Batch>,
+        stdout: W,
+    ) -> Self {
         let config = &state.config;
         let quit_flag = state.quit_flag.as_ref();
         let interrupt_flag = state.interrupt_flag.as_ref();
         let max_buffer_time = config.max_buffer_time.unwrap_or(DEFAULT_MAX_BUFFER_TIME);
         let deadline = Instant::now() + max_buffer_time;
+        let print_ctx = PrintContext::new(stdout, config, interrupt_flag);
 
         Self {
             config,
             quit_flag,
-            interrupt_flag,
+            print_ctx,
             rx,
-            stdout,
             mode: ReceiverMode::Buffering,
             deadline,
             buffer: Vec::with_capacity(MAX_BUFFER_LENGTH),
@@ -170,7 +187,6 @@ impl<'a, W: Write> ReceiverBuffer<'a, W> {
         }
     }
 
-    /// Process results until finished.
     fn process(&mut self) -> ExitCode {
         loop {
             if let Err(ec) = self.poll() {
@@ -180,21 +196,13 @@ impl<'a, W: Write> ReceiverBuffer<'a, W> {
         }
     }
 
-    /// Receive the next worker result.
     fn recv(&self) -> Result<Batch, RecvTimeoutError> {
         match self.mode {
-            ReceiverMode::Buffering => {
-                // Wait at most until we should switch to streaming
-                self.rx.recv_deadline(self.deadline)
-            }
-            ReceiverMode::Streaming => {
-                // Wait however long it takes for a result
-                Ok(self.rx.recv()?)
-            }
+            ReceiverMode::Buffering => self.rx.recv_deadline(self.deadline),
+            ReceiverMode::Streaming => Ok(self.rx.recv()?),
         }
     }
 
-    /// Wait for a result or state change.
     fn poll(&mut self) -> Result<(), ExitCode> {
         match self.recv() {
             Ok(batch) => {
@@ -213,7 +221,7 @@ impl<'a, W: Write> ReceiverBuffer<'a, W> {
                                     }
                                 }
                                 ReceiverMode::Streaming => {
-                                    self.print(&dir_entry)?;
+                                    self.print_ctx.print(&dir_entry)?;
                                 }
                             }
 
@@ -232,9 +240,8 @@ impl<'a, W: Write> ReceiverBuffer<'a, W> {
                     }
                 }
 
-                // If we don't have another batch ready, flush before waiting
-                if self.mode == ReceiverMode::Streaming && self.rx.is_empty() {
-                    self.flush()?;
+                if matches!(self.mode, ReceiverMode::Streaming) && self.rx.is_empty() {
+                    self.print_ctx.flush()?;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -248,39 +255,19 @@ impl<'a, W: Write> ReceiverBuffer<'a, W> {
         Ok(())
     }
 
-    /// Output a path.
-    fn print(&mut self, entry: &DirEntry) -> Result<(), ExitCode> {
-        if let Err(e) = output::print_entry(&mut self.stdout, entry, self.config)
-            && e.kind() != ::std::io::ErrorKind::BrokenPipe
-        {
-            print_error(format!("Could not write to output: {e}"));
-            return Err(ExitCode::GeneralError);
-        }
-
-        if self.interrupt_flag.load(Ordering::Relaxed) {
-            // Ignore any errors on flush, because we're about to exit anyway
-            let _ = self.flush();
-            return Err(ExitCode::KilledBySigint);
-        }
-
-        Ok(())
-    }
-
-    /// Switch ourselves into streaming mode.
     fn stream(&mut self) -> Result<(), ExitCode> {
         self.mode = ReceiverMode::Streaming;
 
         let buffer = mem::take(&mut self.buffer);
         for path in buffer {
-            self.print(&path)?;
+            self.print_ctx.print(&path)?;
         }
 
-        self.flush()
+        self.print_ctx.flush()
     }
 
-    /// Stop looping.
     fn stop(&mut self) -> Result<(), ExitCode> {
-        if self.mode == ReceiverMode::Buffering {
+        if matches!(self.mode, ReceiverMode::Buffering) {
             self.buffer.sort();
             self.stream()?;
         }
@@ -291,26 +278,12 @@ impl<'a, W: Write> ReceiverBuffer<'a, W> {
             Err(ExitCode::Success)
         }
     }
-
-    /// Flush stdout if necessary.
-    fn flush(&mut self) -> Result<(), ExitCode> {
-        if self.stdout.flush().is_err() {
-            // Probably a broken pipe. Exit gracefully.
-            return Err(ExitCode::GeneralError);
-        }
-        Ok(())
-    }
 }
 
-/// State shared by the sender and receiver threads.
 struct WorkerState {
-    /// The search patterns.
     patterns: Vec<Regex>,
-    /// The command line configuration.
     config: Config,
-    /// Flag for cleanly shutting down the parallel walk
     quit_flag: Arc<AtomicBool>,
-    /// Flag specifically for quitting due to ^C
     interrupt_flag: Arc<AtomicBool>,
 }
 
@@ -360,7 +333,6 @@ impl WorkerState {
             .require_git(config.require_git_to_read_vcsignore)
             .overrides(overrides)
             .follow_links(config.follow_links)
-            // No need to check for supported platforms, option is unavailable on unsupported ones
             .same_file_system(config.one_file_system)
             .max_depth(config.max_depth);
 
@@ -403,28 +375,22 @@ impl WorkerState {
         Ok(walker)
     }
 
-    /// Run the receiver work, either on this thread or a pool of background
-    /// threads (for --exec).
     fn receive(&self, rx: Receiver<Batch>) -> ExitCode {
         let config = &self.config;
 
-        // This will be set to `Some` if the `--exec` argument was supplied.
         if let Some(ref cmd) = config.command {
             if cmd.in_batch_mode() {
                 exec::batch(rx.into_iter().flatten(), cmd, config)
             } else {
                 thread::scope(|scope| {
-                    // Each spawned job will store its thread handle in here.
                     let threads = config.threads;
                     let mut handles = Vec::with_capacity(threads);
                     for _ in 0..threads {
                         let rx = rx.clone();
 
-                        // Spawn a job thread that will listen for and execute inputs.
                         let handle =
                             scope.spawn(|| exec::job(rx.into_iter().flatten(), cmd, config));
 
-                        // Push the handle of the spawned thread into the vector for later joining.
                         handles.push(handle);
                     }
                     let exit_codes = handles.into_iter().map(|handle| handle.join().unwrap());
@@ -439,7 +405,6 @@ impl WorkerState {
         }
     }
 
-    /// Spawn the sender threads.
     fn spawn_senders(&self, walker: WalkParallel, tx: Sender<Batch>) {
         walker.run(|| {
             let patterns = &self.patterns;
@@ -451,7 +416,6 @@ impl WorkerState {
                 && !cmd.in_batch_mode()
                 && config.threads > 1
             {
-                // Evenly distribute work between multiple receivers
                 limit = 1;
             }
             let mut tx = BatchSender::new(tx.clone(), limit);
@@ -462,11 +426,6 @@ impl WorkerState {
                 }
 
                 if let Ok(e) = &entry {
-                    // If the entry is a directory that contains a
-                    // "ignore contain" file", we want to skip this
-                    // directory.
-                    // Check the filetype first to avoid unnecessary
-                    // syscalls.
                     if e.file_type().is_some_and(|t| t.is_dir()) {
                         let entry_path = e.path();
                         if config
@@ -478,7 +437,6 @@ impl WorkerState {
                         }
                     }
                     if e.depth() == 0 {
-                        // Skip the root directory entry.
                         return WalkState::Continue;
                     }
                 }
@@ -521,7 +479,6 @@ impl WorkerState {
                     return WalkState::Continue;
                 }
 
-                // Check the name first, since it doesn't require metadata
                 let entry_path = entry.path();
 
                 let search_str = search_str_for_entry(entry_path, config.full_path_base.as_deref());
@@ -533,7 +490,6 @@ impl WorkerState {
                     return WalkState::Continue;
                 }
 
-                // Filter out unwanted extensions.
                 if let Some(ref exts_regex) = config.extensions {
                     if let Some(path_str) = entry_path.file_name() {
                         if !exts_regex.is_match(&filesystem::osstr_to_bytes(path_str)) {
@@ -544,7 +500,6 @@ impl WorkerState {
                     }
                 }
 
-                // Filter out unwanted file types.
                 if let Some(ref file_types) = config.file_types
                     && file_types.should_ignore(&entry)
                 {
@@ -564,7 +519,6 @@ impl WorkerState {
                     }
                 }
 
-                // Filter out unwanted sizes if it is a file and we have been given size constraints.
                 if !config.size_constraints.is_empty() {
                     if entry_path.is_file() {
                         if let Some(metadata) = entry.metadata() {
@@ -584,7 +538,6 @@ impl WorkerState {
                     }
                 }
 
-                // Filter out unwanted modification times
                 if !config.time_constraints.is_empty() {
                     let mut matched = false;
                     if let Some(metadata) = entry.metadata()
@@ -603,7 +556,6 @@ impl WorkerState {
                 if config.is_printing()
                     && let Some(ls_colors) = &config.ls_colors
                 {
-                    // Compute colors in parallel
                     entry.style(ls_colors);
                 }
 
@@ -613,7 +565,6 @@ impl WorkerState {
                     return WalkState::Quit;
                 }
 
-                // Apply pruning.
                 if config.prune {
                     return WalkState::Skip;
                 }
@@ -623,7 +574,6 @@ impl WorkerState {
         });
     }
 
-    /// Perform the recursive scan.
     fn scan(&self, paths: &[PathBuf]) -> Result<ExitCode> {
         let config = &self.config;
         let walker = self.build_walker(paths)?;
@@ -636,7 +586,6 @@ impl WorkerState {
                 quit_flag.store(true, Ordering::Relaxed);
 
                 if interrupt_flag.fetch_or(true, Ordering::Relaxed) {
-                    // Ctrl-C has been pressed twice, exit NOW
                     ExitCode::KilledBySigint.exit();
                 }
             })
@@ -646,10 +595,8 @@ impl WorkerState {
         let (tx, rx) = bounded(2 * config.threads);
 
         let exit_code = thread::scope(|scope| {
-            // Spawn the receiver thread(s)
             let receiver = scope.spawn(|| self.receive(rx));
 
-            // Spawn the sender threads.
             self.spawn_senders(walker, tx);
 
             receiver.join().unwrap()
@@ -668,8 +615,6 @@ fn search_str_for_entry<'a>(
     full_path_base: Option<&std::path::Path>,
 ) -> Cow<'a, OsStr> {
     if let Some(cwd) = full_path_base {
-        // If full_path_base is some, that means that we need to return
-        // the absolute path
         if entry_path.is_absolute() {
             return Cow::Borrowed(entry_path.as_os_str());
         }
@@ -687,11 +632,6 @@ fn search_str_for_entry<'a>(
     }
 }
 
-/// Recursively scan the given search path for files / pathnames matching the patterns.
-///
-/// If the `--exec` argument was supplied, this will create a thread pool for executing
-/// jobs in parallel from a given command line and the discovered paths. Otherwise, each
-/// path will simply be written to standard output.
 pub fn scan(paths: &[PathBuf], patterns: Vec<Regex>, config: Config) -> Result<ExitCode> {
     WorkerState::new(patterns, config).scan(paths)
 }
