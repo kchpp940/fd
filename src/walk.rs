@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::ffi::OsStr;
+use std::fs::FileType;
 use std::io::{self, Write};
 use std::mem;
 use std::path::PathBuf;
@@ -9,12 +10,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use crossbeam_channel::{Receiver, RecvTimeoutError, SendError, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, SendError, Sender, bounded, unbounded};
 use etcetera::BaseStrategy;
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{WalkBuilder, WalkParallel, WalkState};
 use regex::bytes::Regex;
 
+use crate::cache::{CacheKey, FileTypesSnapshot};
 use crate::config::Config;
 use crate::dir_entry::DirEntry;
 use crate::error::print_error;
@@ -687,13 +689,223 @@ fn search_str_for_entry<'a>(
     }
 }
 
+fn build_cache_key(
+    paths: &[PathBuf],
+    patterns: &[Regex],
+    config: &Config,
+) -> CacheKey {
+    let pattern_strings: Vec<String> = patterns.iter().map(|r| r.to_string()).collect();
+
+    let file_types = config.file_types.as_ref().map(|ft| FileTypesSnapshot {
+        files: ft.files,
+        directories: ft.directories,
+        symlinks: ft.symlinks,
+        block_devices: ft.block_devices,
+        char_devices: ft.char_devices,
+        sockets: ft.sockets,
+        pipes: ft.pipes,
+        executables_only: ft.executables_only,
+        empty_only: ft.empty_only,
+    });
+
+    CacheKey {
+        root_paths: paths.to_vec(),
+        patterns: pattern_strings,
+        case_sensitive: config.case_sensitive,
+        ignore_hidden: config.ignore_hidden,
+        read_fdignore: config.read_fdignore,
+        read_vcsignore: config.read_vcsignore,
+        read_parent_ignore: config.read_parent_ignore,
+        read_global_ignore: config.read_global_ignore,
+        require_git_to_read_vcsignore: config.require_git_to_read_vcsignore,
+        follow_links: config.follow_links,
+        one_file_system: config.one_file_system,
+        max_depth: config.max_depth,
+        min_depth: config.min_depth,
+        prune: config.prune,
+        file_types,
+        exclude_patterns: config.exclude_patterns.clone(),
+        ignore_files: config.ignore_files.clone(),
+        ignore_contain: config.ignore_contain.clone(),
+        full_path: config.full_path_base.is_some(),
+        ..Default::default()
+    }
+}
+
+fn scan_with_cache(
+    paths: &[PathBuf],
+    patterns: Vec<Regex>,
+    mut config: Config,
+) -> Result<ExitCode> {
+    let cache_manager = config.cache_manager.take();
+
+    if let Some(ref manager) = cache_manager {
+        let cache_key = build_cache_key(paths, &patterns, &config);
+
+        if let Some(cached_data) = manager.get(&cache_key) {
+            return output_cached_paths(cached_data.paths, &config);
+        }
+    }
+
+    let (exit_code, paths_collected) = scan_and_collect_paths(paths, patterns, config.clone())?;
+
+    if let Some(ref manager) = cache_manager {
+        if exit_code == ExitCode::Success || exit_code == ExitCode::HasResults(true) {
+            let cache_key = build_cache_key(paths, &config);
+            let _ = manager.set(&cache_key, paths_collected.clone());
+        }
+    }
+
+    Ok(exit_code)
+}
+
+fn output_cached_paths(paths: Vec<PathBuf>, config: &Config) -> Result<ExitCode> {
+    if config.quiet {
+        return Ok(ExitCode::HasResults(!paths.is_empty()));
+    }
+
+    if paths.is_empty() {
+        return Ok(ExitCode::Success);
+    }
+
+    let stdout = io::stdout().lock();
+    let mut stdout = io::BufWriter::new(stdout);
+
+    for path in &paths {
+        let display_path = if config.strip_cwd_prefix {
+            crate::filesystem::strip_current_dir(path)
+        } else {
+            path
+        };
+
+        let path_str = if let Some(ref separator) = config.path_separator {
+            display_path
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, separator)
+        } else {
+            display_path.to_string_lossy().to_string()
+        };
+
+        writeln!(stdout, "{path_str}")?;
+    }
+
+    if stdout.flush().is_err() {
+        return Ok(ExitCode::GeneralError);
+    }
+
+    Ok(ExitCode::HasResults(true))
+}
+
+fn scan_and_collect_paths(
+    paths: &[PathBuf],
+    patterns: Vec<Regex>,
+    config: Config,
+) -> Result<(ExitCode, Vec<PathBuf>)> {
+    let state = WorkerState::new(patterns, config.clone());
+    let walker = state.build_walker(paths)?;
+
+    if config.ls_colors.is_some() && config.is_printing() {
+        let quit_flag = Arc::clone(&state.quit_flag);
+        let interrupt_flag = Arc::clone(&state.interrupt_flag);
+
+        let _ = ctrlc::set_handler(move || {
+            quit_flag.store(true, Ordering::Relaxed);
+
+            if interrupt_flag.fetch_or(true, Ordering::Relaxed) {
+                ExitCode::KilledBySigint.exit();
+            }
+        });
+    }
+
+    let (tx, rx) = unbounded();
+    state.spawn_senders(walker, tx);
+
+    let mut paths_collected = Vec::new();
+    let mut hit_max_results = false;
+
+    for result in rx {
+        for item in result {
+            match item {
+                WorkerResult::Entry(entry) => {
+                    if let Some(max) = config.max_results {
+                        if paths_collected.len() >= max {
+                            hit_max_results = true;
+                            state.quit_flag.store(true, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                    paths_collected.push(entry.into_path());
+                }
+                WorkerResult::Error(err) => {
+                    if config.show_filesystem_errors {
+                        print_error(err.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    paths_collected.sort();
+
+    if state.interrupt_flag.load(Ordering::Relaxed) {
+        return Ok((ExitCode::KilledBySigint, paths_collected));
+    }
+
+    if config.quiet {
+        return Ok((ExitCode::HasResults(!paths_collected.is_empty()), paths_collected));
+    }
+
+    if !config.is_printing() {
+        return Ok((ExitCode::Success, paths_collected));
+    }
+
+    let stdout = io::stdout().lock();
+    let mut stdout = io::BufWriter::new(stdout);
+
+    for path in &paths_collected {
+        let display_path = if config.strip_cwd_prefix {
+            crate::filesystem::strip_current_dir(path)
+        } else {
+            path
+        };
+
+        let path_str = if let Some(ref separator) = config.path_separator {
+            display_path
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, separator)
+        } else {
+            display_path.to_string_lossy().to_string()
+        };
+
+        if writeln!(stdout, "{path_str}").is_err() {
+            return Ok((ExitCode::GeneralError, paths_collected));
+        }
+    }
+
+    if stdout.flush().is_err() {
+        return Ok((ExitCode::GeneralError, paths_collected));
+    }
+
+    let exit_code = if paths_collected.is_empty() && !hit_max_results {
+        ExitCode::Success
+    } else {
+        ExitCode::HasResults(true)
+    };
+
+    Ok((exit_code, paths_collected))
+}
+
 /// Recursively scan the given search path for files / pathnames matching the patterns.
 ///
 /// If the `--exec` argument was supplied, this will create a thread pool for executing
 /// jobs in parallel from a given command line and the discovered paths. Otherwise, each
 /// path will simply be written to standard output.
 pub fn scan(paths: &[PathBuf], patterns: Vec<Regex>, config: Config) -> Result<ExitCode> {
-    WorkerState::new(patterns, config).scan(paths)
+    if config.use_cache && config.cache_manager.is_some() {
+        scan_with_cache(paths, patterns, config)
+    } else {
+        WorkerState::new(patterns, config).scan(paths)
+    }
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+mod cache;
 mod cli;
 mod config;
 mod dir_entry;
@@ -24,6 +25,7 @@ use globset::GlobBuilder;
 use lscolors::LsColors;
 use regex::bytes::{Regex, RegexBuilder, RegexSetBuilder};
 
+use crate::cache::CacheManager;
 use crate::cli::{ColorWhen, HyperlinkWhen, Opts};
 use crate::config::Config;
 use crate::exec::CommandSet;
@@ -73,6 +75,13 @@ fn main() {
 
 fn run() -> Result<ExitCode> {
     let opts = Opts::parse();
+
+    if opts.clear_cache {
+        let cache_dir = opts.cache_dir.as_deref();
+        CacheManager::clear(cache_dir)?;
+        eprintln!("Cache cleared successfully.");
+        return Ok(ExitCode::Success);
+    }
 
     #[cfg(feature = "completions")]
     if let Some(shell) = opts.gen_completions()? {
@@ -371,6 +380,16 @@ fn construct_config(mut opts: Opts, pattern_regexps: &[String]) -> Result<Config
         max_results: opts.max_results(),
         strip_cwd_prefix: opts.strip_cwd_prefix(|| !(opts.null_separator || has_command)),
         ignore_contain: opts.ignore_contain,
+        use_cache: opts.cache,
+        cache_manager: if opts.cache {
+            let cache_dir = opts
+                .cache_dir
+                .or_else(CacheManager::default_cache_dir)
+                .unwrap_or_else(|| PathBuf::from("/tmp/fd_cache"));
+            Some(CacheManager::new(cache_dir, true))
+        } else {
+            None
+        },
     })
 }
 
